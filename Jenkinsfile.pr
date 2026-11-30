@@ -1,10 +1,13 @@
+﻿
 // =====================================================================
 // Jenkinsfile.pr - PIPELINE 1 : Build & Smoke sur Pull Request
-// Declenche quand une Pull Request est ouverte (ou mise a jour) vers dev
+// Declenche quand une Pull Request est ouverte ou mise a jour vers dev
 // =====================================================================
 
-// Fonction qui ecrit le rapport de pipeline (archive dans Jenkins)
+// Fonction de generation du rapport
 def writeReport(String status) {
+    sh 'mkdir -p reports'
+
     def report = """RAPPORT DE PIPELINE - BUILD & SMOKE SUR PULL REQUEST
 =====================================================
 Pipeline      : ${env.JOB_NAME}
@@ -17,23 +20,25 @@ Statut        : ${status}
 Duree         : ${currentBuild.durationString}
 URL du build  : ${env.BUILD_URL}
 """
-    writeFile file: 'reports/pipeline-report.txt', text: report, encoding: 'UTF-8'
+
+    writeFile file: 'reports/pipeline-report.txt',
+              text: report,
+              encoding: 'UTF-8'
 }
 
 pipeline {
     agent any
 
     options {
-        skipDefaultCheckout()                         // le checkout est fait dans le stage Checkout
-        timestamps()                                  // affiche l'heure devant chaque ligne de log
-        timeout(time: 15, unit: 'MINUTES')            // arrete le build s'il bloque
-        buildDiscarder(logRotator(numToKeepStr: '10'))// garde seulement les 10 derniers builds
+        skipDefaultCheckout()
+        timestamps()
+        timeout(time: 15, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
     }
 
     environment {
         IMAGE     = "devops-todo-api:pr-${env.CHANGE_ID}-${env.BUILD_NUMBER}"
         CONTAINER = "todo-pr-${env.CHANGE_ID}-${env.BUILD_NUMBER}"
-        PORT      = '5001'
     }
 
     stages {
@@ -47,53 +52,97 @@ pipeline {
 
         stage('Setup') {
             steps {
-                bat 'if exist reports rmdir /s /q reports'
-                bat 'mkdir reports'
-                bat 'python --version'
-                bat 'docker --version'
+                sh '''
+                    rm -rf reports
+                    mkdir -p reports
+
+                    echo "Verification de Python"
+                    python3 --version
+
+                    echo "Verification de Docker"
+                    docker --version
+
+                    echo "Verification du smoke test"
+                    test -f smoke_test.py
+                '''
             }
         }
 
         stage('Build') {
             steps {
-                bat "docker build -t ${IMAGE} . > reports\\build.log 2>&1"
-                bat 'type reports\\build.log'
+                sh '''
+                    set +e
+                    docker build -t "$IMAGE" . > reports/build.log 2>&1
+                    STATUS=$?
+                    cat reports/build.log
+                    exit $STATUS
+                '''
             }
         }
 
         stage('Run (Docker)') {
             steps {
-                bat "docker run -d --name ${CONTAINER} -p ${PORT}:5000 ${IMAGE}"
-                bat 'docker ps'
+                sh '''
+                    docker run -d \
+                        --name "$CONTAINER" \
+                        --network container:jenkins \
+                        "$IMAGE"
+
+                    docker ps
+                '''
             }
         }
 
         stage('Smoke Test') {
             steps {
-                bat "python smoke_test.py http://localhost:${PORT} reports\\smoke-results.txt"
+                sh '''
+                    python3 smoke_test.py \
+                        http://127.0.0.1:5000 \
+                        reports/smoke-results.txt
+                '''
             }
         }
 
         stage('Archive Artifacts') {
             steps {
-                script { writeReport('SUCCESS') }
-                archiveArtifacts artifacts: 'reports/**', fingerprint: true
+                script {
+                    writeReport('SUCCESS')
+                }
+
+                archiveArtifacts artifacts: 'reports/**',
+                                 fingerprint: true
             }
         }
     }
 
     post {
         always {
-            echo 'Cleanup : sauvegarde des logs du conteneur, archivage, puis suppression'
-            bat(script: "docker logs ${CONTAINER} > reports\\container.log 2>&1", returnStatus: true)
-            script { writeReport(currentBuild.currentResult) }
-            archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
-            bat(script: "docker rm -f ${CONTAINER}", returnStatus: true)
-            bat(script: "docker rmi ${IMAGE}", returnStatus: true)
+            echo 'Cleanup : sauvegarde des logs et suppression des ressources'
+
+            sh '''
+                mkdir -p reports
+
+                docker logs "$CONTAINER" \
+                    > reports/container.log 2>&1 || true
+            '''
+
+            script {
+                writeReport(currentBuild.currentResult)
+            }
+
+            archiveArtifacts artifacts: 'reports/**',
+                             allowEmptyArchive: true
+
+            sh '''
+                docker rm -f "$CONTAINER" || true
+                docker rmi "$IMAGE" || true
+            '''
         }
+
         success {
             echo 'RESULTAT : PASSED - la Pull Request peut etre fusionnee dans dev'
         }
+
         failure {
             echo 'RESULTAT : FAILED - corriger le probleme avant de fusionner'
         }
