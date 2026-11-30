@@ -1,0 +1,150 @@
+﻿
+// =====================================================================
+// Jenkinsfile.pr - PIPELINE 1 : Build & Smoke sur Pull Request
+// Declenche quand une Pull Request est ouverte ou mise a jour vers dev
+// =====================================================================
+
+// Fonction de generation du rapport
+def writeReport(String status) {
+    sh 'mkdir -p reports'
+
+    def report = """RAPPORT DE PIPELINE - BUILD & SMOKE SUR PULL REQUEST
+=====================================================
+Pipeline      : ${env.JOB_NAME}
+Build         : #${env.BUILD_NUMBER}
+Pull Request  : #${env.CHANGE_ID} - ${env.CHANGE_TITLE}
+Branches      : ${env.CHANGE_BRANCH} -> ${env.CHANGE_TARGET}
+Auteur        : ${env.CHANGE_AUTHOR}
+Image Docker  : ${env.IMAGE}
+Statut        : ${status}
+Duree         : ${currentBuild.durationString}
+URL du build  : ${env.BUILD_URL}
+"""
+
+    writeFile file: 'reports/pipeline-report.txt',
+              text: report,
+              encoding: 'UTF-8'
+}
+
+pipeline {
+    agent any
+
+    options {
+        skipDefaultCheckout()
+        timestamps()
+        timeout(time: 15, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    environment {
+        IMAGE     = "devops-todo-api:pr-${env.CHANGE_ID}-${env.BUILD_NUMBER}"
+        CONTAINER = "todo-pr-${env.CHANGE_ID}-${env.BUILD_NUMBER}"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo "Pull Request #${env.CHANGE_ID} : ${env.CHANGE_BRANCH} -> ${env.CHANGE_TARGET}"
+            }
+        }
+
+        stage('Setup') {
+            steps {
+                sh '''
+                    rm -rf reports
+                    mkdir -p reports
+
+                    echo "Verification de Python"
+                    python3 --version
+
+                    echo "Verification de Docker"
+                    docker --version
+
+                    echo "Verification du smoke test"
+                    test -f smoke_test.py
+                '''
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh '''
+                    set +e
+                    docker build -t "$IMAGE" . > reports/build.log 2>&1
+                    STATUS=$?
+                    cat reports/build.log
+                    exit $STATUS
+                '''
+            }
+        }
+
+        stage('Run (Docker)') {
+            steps {
+                sh '''
+                    docker run -d \
+                        --name "$CONTAINER" \
+                        --network container:jenkins \
+                        "$IMAGE"
+
+                    docker ps
+                '''
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh '''
+                    python3 smoke_test.py \
+                        http://127.0.0.1:5000 \
+                        reports/smoke-results.txt
+                '''
+            }
+        }
+
+        stage('Archive Artifacts') {
+            steps {
+                script {
+                    writeReport('SUCCESS')
+                }
+
+                archiveArtifacts artifacts: 'reports/**',
+                                 fingerprint: true
+            }
+        }
+    }
+
+    post {
+        always {
+            echo 'Cleanup : sauvegarde des logs et suppression des ressources'
+
+            sh '''
+                mkdir -p reports
+
+                docker logs "$CONTAINER" \
+                    > reports/container.log 2>&1 || true
+            '''
+
+            script {
+                writeReport(currentBuild.currentResult)
+            }
+
+            archiveArtifacts artifacts: 'reports/**',
+                             allowEmptyArchive: true
+
+            sh '''
+                docker rm -f "$CONTAINER" || true
+                docker rmi "$IMAGE" || true
+            '''
+        }
+
+        success {
+            echo 'RESULTAT : PASSED - la Pull Request peut etre fusionnee dans dev'
+        }
+
+        failure {
+            echo 'RESULTAT : FAILED - corriger le probleme avant de fusionner'
+        }
+    }
+}
